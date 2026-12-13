@@ -8,6 +8,7 @@ import { Chip } from '@/components/Chip'
 import { DateTimeField } from '@/components/DateTimeField'
 import { PageHeader } from '@/components/PageHeader'
 import { TagsField } from '@/components/TagsField'
+import { TitleField } from '@/components/TitleField'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -20,7 +21,6 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
@@ -124,13 +124,19 @@ function TransactionEditor({
   const [date, setDate] = useState(() => (Number.isNaN(initial.date) ? Date.now() : initial.date))
   const [description, setDescription] = useState(initial.description ?? '')
 
-  // Most used categories for this type first.
+  // Most used categories for this type first; ties go to the more recently used.
   const sortedCategories = useMemo(() => {
-    const usage = new Map<Id, number>()
-    for (const t of transactions) {
-      if (t.type === type && t.categoryId) usage.set(t.categoryId, (usage.get(t.categoryId) ?? 0) + 1)
-    }
-    return [...categories].sort((a, b) => (usage.get(b.id) ?? 0) - (usage.get(a.id) ?? 0))
+    const usage = new Map<Id, { count: number; rank: number }>()
+    transactions.forEach((t, i) => {
+      if (t.type !== type || !t.categoryId) return
+      const u = usage.get(t.categoryId)
+      // Transactions are newest first, so the first sighting is the latest use.
+      if (u) u.count++
+      else usage.set(t.categoryId, { count: 1, rank: i })
+    })
+    const count = (id: Id) => usage.get(id)?.count ?? 0
+    const rank = (id: Id) => usage.get(id)?.rank ?? Infinity
+    return [...categories].sort((a, b) => count(b.id) - count(a.id) || rank(a.id) - rank(b.id))
   }, [transactions, categories, type])
 
   const sortedTagNames = useMemo(() => {
@@ -139,23 +145,38 @@ function TransactionEditor({
     return [...tags].sort((a, b) => (usage.get(b.id) ?? 0) - (usage.get(a.id) ?? 0)).map((t) => t.name)
   }, [transactions, tags])
 
-  // Earlier titles for this type, newest first, with the category they had.
+  // Earlier titles for this type: how often each was used, overall and per category.
   const knownTitles = useMemo(() => {
-    const seen = new Map<string, { title: string; categoryId?: Id }>()
-    for (const t of transactions) {
-      if (t.type !== type || !t.title) continue
-      const key = t.title.toLowerCase()
-      if (!seen.has(key)) seen.set(key, { title: t.title, categoryId: t.categoryId })
-    }
+    const seen = new Map<string, TitleUsage>()
+    transactions.forEach((t, i) => {
+      if (t.type !== type || !t.title) return
+      const key = t.title.trim().toLowerCase()
+      let usage = seen.get(key)
+      // Newest first: keep the latest spelling and when it was last used.
+      if (!usage) seen.set(key, (usage = { title: t.title.trim(), count: 0, rank: i, byCategory: new Map() }))
+      usage.count++
+      if (t.categoryId) usage.byCategory.set(t.categoryId, (usage.byCategory.get(t.categoryId) ?? 0) + 1)
+    })
     return seen
   }, [transactions, type])
 
+  // The chosen category's usual titles first, most used first; then all the others.
+  const sortedTitles = useMemo(() => {
+    const categoryId = categories.find((c) => c.name.toLowerCase() === categoryName.trim().toLowerCase())?.id
+    const inCategory = (u: TitleUsage) => (categoryId && u.byCategory.get(categoryId)) || 0
+    return [...knownTitles.values()]
+      .sort((a, b) => inCategory(b) - inCategory(a) || b.count - a.count || a.rank - b.rank)
+      .map((u) => u.title)
+  }, [knownTitles, categories, categoryName])
+
   function onTitleChange(value: string) {
     setTitle(value)
-    // Picking a known title fills in its usual category.
+    // Picking a known title fills in the category it's most often filed under.
     const known = knownTitles.get(value.trim().toLowerCase())
-    const category = known?.categoryId && categories.find((c) => c.id === known.categoryId)
-    if (category && !categoryName.trim()) setCategoryName(category.name)
+    if (!known || categoryName.trim()) return
+    const [categoryId] = [...known.byCategory].reduce((best, entry) => (entry[1] > best[1] ? entry : best), ['', 0])
+    const category = categories.find((c) => c.id === categoryId)
+    if (category) setCategoryName(category.name)
   }
 
   function goBack() {
@@ -269,18 +290,7 @@ function TransactionEditor({
         {type === 'TRANSFER' && <Field label="To">{accountChips(toAccountId, setToAccountId, accountId)}</Field>}
 
         <Field label="Title" htmlFor="tx-title">
-          <Input
-            id="tx-title"
-            list="tx-titles"
-            autoComplete="off"
-            value={title}
-            onChange={(e) => onTitleChange(e.target.value)}
-          />
-          <datalist id="tx-titles">
-            {[...knownTitles.values()].slice(0, 300).map((t) => (
-              <option key={t.title} value={t.title} />
-            ))}
-          </datalist>
+          <TitleField id="tx-title" value={title} onChange={onTitleChange} suggestions={sortedTitles} />
         </Field>
 
         <Field label={type === 'TRANSFER' ? 'Category (optional)' : 'Category'} htmlFor="tx-category">
@@ -307,6 +317,16 @@ function TransactionEditor({
       </form>
     </div>
   )
+}
+
+type TitleUsage = {
+  /** Latest spelling. */
+  title: string
+  count: number
+  /** Position of its latest use among transactions, newest first. */
+  rank: number
+  /** Uses per category id. */
+  byCategory: Map<Id, number>
 }
 
 function Field({ label, htmlFor, children }: { label: string; htmlFor?: string; children: ReactNode }) {
